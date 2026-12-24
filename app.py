@@ -152,12 +152,28 @@ def retrieve(question, allowed_ids):
     _, ids = st.session_state.index.search(query, k, params=params)
     return [st.session_state.chunks[i] for i in ids[0] if i >= 0]
 
+# Vague requests such as "explain this" or "summarize the document".
+OVERVIEW = re.compile(
+    r"^\W*((can|could) you\s+)?(please\s+)?"
+    r"(explain|summari[sz]e|describe|overview|what(\s+is|'s)(?=\s+(this|it)))"
+    r"(\s+to)?(\s+me)?(\s+(this|it|the))?(\s+(document|file|section))?(\s+about)?"
+    r"(\s+please)?\W*$",
+    re.IGNORECASE,
+)
+OVERVIEW_LIMIT = 8
+
+
+def overview_passages(ids):
+    """Take passages spread evenly across the selection, in reading order."""
+    count = min(OVERVIEW_LIMIT, len(ids))
+    return [st.session_state.chunks[ids[i * len(ids) // count]] for i in range(count)]
+
 
 def squash(text):
     return " ".join(str(text).split()).lower()
 
 
-def ask_groq(api_key, model, question, hits):
+def ask_groq(api_key, model, question, hits, overview=False):
     """Answer from the excerpts only, keeping sources whose quotes really exist."""
     context = "\n\n".join(
         f"[{n}] document={c['doc']} | page={c['page']} | section={c['section']} | "
@@ -172,6 +188,11 @@ def ask_groq(api_key, model, question, hits):
         '"sources": [{"id": 1, "quote": "text copied exactly from that excerpt"}]}. '
         "If the excerpts do not clearly contain the answer, set answerable to false."
     )
+    if overview:
+        question = (
+            "Explain in plain language what these excerpts say. 'This' and 'it' mean "
+            "the excerpts, so this is answerable. Cite a quote for each main point."
+        )
     response = Groq(api_key=api_key).chat.completions.create(
         model=model,
         temperature=0,
@@ -256,7 +277,11 @@ if question:
     with st.chat_message("assistant"):
         try:
             with st.spinner("Searching your documents..."):
-                answer, sources = ask_groq(api_key, model, question, retrieve(question, allowed))
+                overview = bool(OVERVIEW.match(question))
+                hits = overview_passages(allowed) if overview else retrieve(question, allowed)
+                answer, sources = ask_groq(api_key, model, question, hits, overview)
+                if overview and sources and len(allowed) > len(hits):
+                    answer += f"\n\n*Based on {len(hits)} of {len(allowed)} passages.*"
         except Exception as error:
             st.error(f"The request failed. Try again in a minute. Details: {error}")
             st.stop()
@@ -266,3 +291,4 @@ if question:
         {"role": "user", "content": question},
         {"role": "assistant", "content": answer, "sources": sources},
     ]
+
